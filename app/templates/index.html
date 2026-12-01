@@ -103,7 +103,7 @@
 <body>
 <header>
   <h1>航测底图切片调度演示</h1>
-  <p>256×256 PNG 瓦片 · 边缘按实际尺寸裁切 · 两台本地模拟执行器 · 连续行分工 → 空闲偷取 → 掉线重派 / 迟到拒收</p>
+  <p>256×256 PNG 瓦片 · 边缘按实际尺寸裁切 · 两台本地模拟执行器 · 连续行分工 → 空闲偷取 → 掉线重派 / 迟到拒收 · 切图中途换图</p>
 </header>
 
 <div class="layout">
@@ -116,7 +116,9 @@
       </div>
       <div class="flash" id="upload-flash"></div>
       <p class="hint" style="margin-bottom:0">
-        支持 PNG / JPG / TIFF / BMP / WebP，≤64 MiB。上传新图会开启新任务并重置两台执行器。
+        支持 PNG / JPG / TIFF / BMP / WebP，≤64 MiB。新图校验通过后<span style="color:var(--a)">立即切换</span>到新任务，
+        不必等旧切片收尾；旧任务在切的瓦片稍后回交会被忽略，不会污染新网格。<br>
+        校验失败（坏文件 / 非法尺寸）则保留原任务，进度不变。
       </p>
     </div>
 
@@ -183,10 +185,18 @@ document.getElementById("upload-btn").addEventListener("click", async () => {
   btn.disabled = true; btn.textContent = "上传中…";
   try {
     const r = await fetch("/api/jobs", {method: "POST", body: fd});
-    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).description || r.status);
+    if (!r.ok) {
+      const err = await r.json().catch(() => ({}));
+      throw new Error((err.description || r.status) +
+        "（新图校验失败，已保留当前任务）");
+    }
+    const body = await r.json();
     lastEventTime = 0;
     document.getElementById("log").innerHTML = "";
+    flash.style.color = "var(--ok)";
+    flash.textContent = `已切换到新任务 ${body.job_id}：${body.width}×${body.height}，旧任务未收尾部分不再计入。`;
   } catch (e) {
+    flash.style.color = "var(--danger)";
     flash.textContent = "上传失败：" + e.message;
   } finally {
     btn.disabled = false; btn.textContent = "上传并开始切片";
@@ -291,7 +301,7 @@ function renderJob(job) {
     <div>源文件<b title="${safeName}">${safeName}</b></div>
     <div>原图尺寸<b>${job.image_width} × ${job.image_height} px</b></div>
     <div>瓦片总数<b>${job.total}</b></div>
-    <div>已交付 / 切割中 / 待派
+    <div>已交付 / 切割中 / 待派（仅本任务）
       <b>${job.counts.DELIVERED} / ${job.counts.ASSIGNED} / ${job.counts.PENDING}</b></div>
     <div>状态<b>${job.active ? "进行中" : "已完成"}（${job.duration ?? "-"} s）</b></div>`;
   document.getElementById("progress").style.width = (job.progress * 100).toFixed(1) + "%";

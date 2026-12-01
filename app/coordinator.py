@@ -7,17 +7,23 @@
    正在切割的瓦片不进队列，因此始终留在原执行器手中。
 3. 执行器掉线（手动模拟或心跳超时）后，其队列中未交付的瓦片全部重派给在线执行器；
    掉线执行器之后的迟到交付凭"任务代次(generation)"识别并拒收。
+4. 换图：新任务校验通过后立即切换（job_token/job_id 变更），旧任务未收尾的切割
+   继续跑完但其结果按任务票据丢弃；每张瓦片绑定自己的任务目录，互不覆盖。
 """
 
 from __future__ import annotations
 
 import math
+import os
+import re
 import threading
 import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Deque, Dict, Iterator, List, Optional, Tuple
+
+from PIL import Image
 
 from .tiler import TileSpec, build_grid
 
@@ -30,17 +36,49 @@ DELIVERED = "DELIVERED"    # 已交付 PNG
 ONLINE = "ONLINE"
 OFFLINE = "OFFLINE"
 
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
 
 @dataclass
 class Tile:
     spec: TileSpec
+    job_id: str = ""
+    job_dir: str = ""
+    image_path: str = ""                 # 本任务原图，随瓦片冻结，避免读全局当前任务
     state: str = PENDING
     owner: Optional[str] = None          # 当前归属执行器 id
     generation: int = 0                  # 每次（重新）派发 +1，用于迟到结果识别
     attempts: int = 0                    # 派发次数
     delivered_by: Optional[str] = None
     output_path: Optional[str] = None
-    rejected_count: int = 0              # 被拒收的迟到交付次数
+    rejected_count: int = 0              # 被拒收的迟到交付次数（仅当前任务）
+
+
+@dataclass(frozen=True)
+class TaskTicket:
+    """一次领活时冻结的任务上下文。
+
+    执行器必须只使用票据里的原图路径/产物路径，不能在切割时再读取
+    协调器的“当前任务”：否则换图后旧瓦片会被写进新任务目录，并可能
+    因为行列号与代次恰好相同而被误验收。
+    """
+
+    job_id: str
+    tile_id: str
+    generation: int
+    spec: TileSpec
+    image_path: str
+    output_path: str
+
+    # 兼容旧的三元组解包（tile_id, generation, spec）
+    def __iter__(self) -> Iterator[object]:
+        return iter((self.tile_id, self.generation, self.spec))
+
+    def __len__(self) -> int:
+        return 3
+
+    def __getitem__(self, index: int):
+        return (self.tile_id, self.generation, self.spec)[index]
 
 
 @dataclass
@@ -53,6 +91,8 @@ class Worker:
     # 队列元素：(tile_id, 派发时的 generation)
     queue: Deque[Tuple[str, int]] = field(default_factory=deque)
     in_flight: Optional[str] = None      # 正在切割的瓦片 id（不参与偷取/重派）
+    in_flight_generation: Optional[int] = None
+    in_flight_job_id: Optional[str] = None
     delivered: int = 0
     rejected: int = 0
     stolen: int = 0
@@ -72,6 +112,7 @@ class Coordinator:
 
         self.job_id: Optional[str] = None
         self.job_active: bool = False
+        self.job_token: int = 0              # 每次换图 +1，用于识别旧任务回包
         self.source_filename: Optional[str] = None
         self.image_path: Optional[str] = None
         self.job_dir: Optional[str] = None
@@ -88,6 +129,18 @@ class Coordinator:
         self.events.appendleft(
             {"time": time.time(), "level": level, "message": message}
         )
+
+    def log_warning(self, message: str) -> None:
+        with self._lock:
+            self._log(message, level="WARN")
+
+    def get_tile(self, tile_id: str) -> Optional[Tile]:
+        """取当前任务的瓦片；旧任务的瓦片对象不对外暴露。"""
+        with self._lock:
+            tile = self.tiles.get(tile_id)
+            if tile is not None and tile.job_id == self.job_id:
+                return tile
+            return None
 
     def _wake_all(self) -> None:
         for w in self.workers.values():
@@ -124,12 +177,23 @@ class Coordinator:
         job_dir: str,
         width: int,
         height: int,
+        job_id: Optional[str] = None,
     ) -> str:
-        """装入一张新底图：重建瓦片表并按连续瓦片行做初始分工。"""
+        """装入一张新底图：重建瓦片表并按连续瓦片行做初始分工。
+
+        换图流程的隔离保证：
+        - job_token 自增，旧任务执行器的领活/交付请求按任务 id 识别并丢弃；
+        - 每张瓦片绑定自己的 job_id/job_dir/原图路径，产物写在任务自己的目录；
+        - 执行器统计按任务重新计数，旧任务未完成的迟到交付不会计入新任务进度。即使
+          新旧网格行列号完全相同，进度与下载也只反映本次任务。
+        """
         with self._lock:
             specs = build_grid(width, height)
-            job_id = uuid.uuid4().hex[:12]
+            job_id = job_id or uuid.uuid4().hex[:12]
+            if not _JOB_ID_RE.match(job_id):
+                raise ValueError(f"非法任务 id: {job_id!r}")
 
+            self.job_token += 1
             self.job_id = job_id
             self.job_active = True
             self.image_path = image_path
@@ -143,24 +207,32 @@ class Coordinator:
             self.tile_order.clear()
 
             for spec in specs:
-                tile = Tile(spec=spec)
+                tile = Tile(
+                    spec=spec,
+                    job_id=job_id,
+                    job_dir=job_dir,
+                    image_path=image_path,
+                )
                 self.tiles[tile.spec.tile_id] = tile
                 self.tile_order.append(tile.spec.tile_id)
 
-            # 执行器统计与队列随新任务重置
+            # 执行器统计与队列随新任务重置；旧任务的在切瓦片由代次 + 任务票据兜底
             for w in self.workers.values():
                 w.queue.clear()
                 w.in_flight = None
+                w.in_flight_generation = None
+                w.in_flight_job_id = None
                 w.delivered = 0
                 w.rejected = 0
                 w.stolen = 0
                 w.state = ONLINE
                 w.last_heartbeat = time.time()
+                w.wake_event.set()
 
             self._log(
                 f"新任务 {job_id}：{source_filename} {width}x{height}，"
                 f"共 {len(specs)} 张瓦片（{specs[-1].row + 1} 行 x "
-                f"{specs[-1].col + 1} 列）"
+                f"{specs[-1].col + 1} 列）；旧任务未收尾部分不再计入"
             )
             self._initial_split()
             self._wake_all()
@@ -173,7 +245,6 @@ class Coordinator:
         worker_ids = list(self.workers.keys())
         n = len(worker_ids)
         total_rows = self.tiles[self.tile_order[-1]].spec.row + 1
-        total_cols = self.tiles[self.tile_order[-1]].spec.col + 1
 
         bands: List[List[str]] = [[] for _ in range(n)]
         if total_rows >= n:
@@ -209,6 +280,17 @@ class Coordinator:
             f"（代次 {tile.generation}）"
         )
 
+    def _make_ticket(self, tile: Tile, generation: int) -> TaskTicket:
+        """调用方需持锁；票据冻结任务上下文，执行器不得读取全局当前任务。"""
+        return TaskTicket(
+            job_id=tile.job_id,
+            tile_id=tile.spec.tile_id,
+            generation=generation,
+            spec=tile.spec,
+            image_path=tile.image_path,
+            output_path=os.path.join(tile.job_dir, "tiles", tile.spec.filename),
+        )
+
     # ----------------------------------------------------- 执行器侧接口
     def heartbeat(self, worker_id: str) -> None:
         with self._lock:
@@ -216,11 +298,12 @@ class Coordinator:
             if w and w.state == ONLINE:
                 w.last_heartbeat = time.time()
 
-    def next_task(self, worker_id: str) -> Optional[Tuple[str, int, TileSpec]]:
+    def next_task(self, worker_id: str) -> Optional[TaskTicket]:
         """执行器领取下一张瓦片。
 
         顺序：自己队列 -> 空闲则从其他在线执行器队列尾部偷取尚未开工的瓦片。
-        返回 (tile_id, generation, spec)，没有活时返回 None。
+        返回冻结了任务上下文的 TaskTicket（仍支持旧的三元组解包），
+        没有活时返回 None。执行器必须使用票据内的路径，不得读取全局当前任务。
         """
         with self._lock:
             w = self.workers.get(worker_id)
@@ -238,8 +321,7 @@ class Coordinator:
                     and tile.owner == worker_id
                     and tile.generation == gen
                 ):
-                    w.in_flight = tile_id
-                    return tile_id, gen, tile.spec
+                    return self._start_tile_locked(w, tile, gen)
                 # 队列里残留的失效条目（理论上会被重派流程清掉，这里兜底丢弃）
 
             # 2. work stealing：挑队列最长的在线执行器，接手其尾部一半
@@ -291,13 +373,40 @@ class Coordinator:
             tile.owner = worker_id
             tile.generation += 1
             tile.attempts += 1
-            w.in_flight = first_id
             w.stolen += 1
             self._log(
                 f"工作偷取：{w.name} 空闲，从 {victim.name} 接手未开工瓦片 "
                 f"{first_id} 并立即开工（代次 {tile.generation}）"
             )
-            return first_id, tile.generation, tile.spec
+            return self._start_tile_locked(w, tile, tile.generation)
+
+    def _start_tile_locked(self, w: Worker, tile: Tile,
+                           generation: int) -> TaskTicket:
+        w.in_flight = tile.spec.tile_id
+        w.in_flight_generation = generation
+        w.in_flight_job_id = tile.job_id
+        return self._make_ticket(tile, generation)
+
+    def _clear_in_flight_locked(self, w: Worker, tile_id: str,
+                                generation: int, job_id: Optional[str]) -> None:
+        """只清理与本次交付/失败完全对应的在切标记，避免旧任务回包误清新任务。"""
+        if (
+            w.in_flight == tile_id
+            and w.in_flight_generation == generation
+            and (job_id is None or w.in_flight_job_id == job_id)
+        ):
+            w.in_flight = None
+            w.in_flight_generation = None
+            w.in_flight_job_id = None
+
+    @staticmethod
+    def _is_within(root: str, target: str) -> bool:
+        try:
+            root_real = os.path.realpath(root)
+            target_real = os.path.realpath(target)
+            return os.path.commonpath([root_real, target_real]) == root_real
+        except (ValueError, OSError):
+            return False
 
     def deliver(
         self,
@@ -305,14 +414,40 @@ class Coordinator:
         tile_id: str,
         generation: int,
         output_path: str,
+        job_id: Optional[str] = None,
     ) -> Tuple[bool, str]:
-        """执行器交付成品。代次不匹配 / 已重派 / 已交付 -> 拒收。"""
+        """执行器交付成品。
+
+        验收条件：任务一致（job_id）、产物位于本任务目录、owner + generation 一致、
+        PNG 实际尺寸与瓦片描述一致。任何一项不符都拒收，且绝不对另一任务的
+        文件做清理；旧任务迟到的结果会被丢弃而不计入新任务进度。
+        """
         with self._lock:
             w = self.workers.get(worker_id)
             tile = self.tiles.get(tile_id)
             if not w or not tile:
                 return False, "未知执行器或瓦片"
 
+            # 1. 跨任务隔离：换图后旧执行器持有的票据一律作废
+            if job_id is not None and job_id != tile.job_id:
+                self._log(
+                    f"忽略 {w.name} 的旧任务瓦片 {tile_id}："
+                    f"交付任务 {job_id}，当前任务 {tile.job_id}",
+                    level="WARN",
+                )
+                return False, "旧任务结果已忽略"
+
+            # 2. 产物必须位于本瓦片所属任务目录内（防止跨任务写入/删除）
+            if not self._is_within(tile.job_dir, output_path):
+                tile.rejected_count += 1
+                w.rejected += 1
+                self._log(
+                    f"拒收 {w.name} 的瓦片 {tile_id}：产物路径不属于当前任务",
+                    level="WARN",
+                )
+                return False, "产物路径不属于当前任务"
+
+            # 3. 同任务内的归属/代次校验
             if tile.state == DELIVERED:
                 tile.rejected_count += 1
                 w.rejected += 1
@@ -333,11 +468,34 @@ class Coordinator:
                 )
                 return False, "瓦片已重派，迟到结果拒收"
 
+            # 4. 产物自检：确认是实际尺寸正确的 PNG，避免“尺寸不对却标已交付”
+            if not self._tile_output_ok(output_path, tile):
+                tile.rejected_count += 1
+                w.rejected += 1
+                self._log(
+                    f"拒收 {w.name} 的瓦片 {tile_id}：产物缺失或尺寸与网格不符"
+                    f"（期望 {tile.spec.width}x{tile.spec.height}）",
+                    level="WARN",
+                )
+                return False, "产物尺寸与瓦片描述不符"
+
+            # 5. 只在验收通过后原子落盘到本任务目录
+            final_path = os.path.join(tile.job_dir, "tiles", tile.spec.filename)
+            try:
+                os.makedirs(os.path.dirname(final_path), exist_ok=True)
+                if os.path.realpath(output_path) != os.path.realpath(final_path):
+                    os.replace(output_path, final_path)
+            except OSError as exc:
+                self._log(
+                    f"验收落盘失败：瓦片 {tile_id}（{exc}）", level="WARN"
+                )
+                return False, f"落盘失败: {exc}"
+
             tile.state = DELIVERED
             tile.delivered_by = worker_id
-            tile.output_path = output_path
+            tile.output_path = final_path
             w.delivered += 1
-            w.in_flight = None
+            self._clear_in_flight_locked(w, tile_id, generation, tile.job_id)
             self._log(
                 f"验收：{w.name} 交付瓦片 {tile_id} "
                 f"({tile.spec.width}x{tile.spec.height} PNG)"
@@ -345,15 +503,37 @@ class Coordinator:
             self._maybe_finish_locked()
             return True, "已验收"
 
+    @staticmethod
+    def _tile_output_ok(output_path: str, tile: Tile) -> bool:
+        if not output_path or not os.path.isfile(output_path):
+            return False
+        try:
+            with Image.open(output_path) as im:
+                return im.format == "PNG" and im.size == (
+                    tile.spec.width,
+                    tile.spec.height,
+                )
+        except Exception:
+            return False
+
     def task_failed(self, worker_id: str, tile_id: str, generation: int,
-                    error: str) -> None:
-        """切割本身报错时：瓦片退回待办并重派，避免任务卡死。"""
+                    error: str, job_id: Optional[str] = None) -> None:
+        """切割本身报错时：瓦片退回待办并重派，避免任务卡死。
+
+        换图后旧执行器的失败回包直接忽略，不得影响新任务的瓦片与队列。
+        """
         with self._lock:
             w = self.workers.get(worker_id)
             tile = self.tiles.get(tile_id)
             if not w or not tile:
                 return
-            w.in_flight = None
+            if job_id is not None and job_id != tile.job_id:
+                self._log(
+                    f"忽略 {w.name} 旧任务瓦片 {tile_id} 的失败回包（{error}）",
+                    level="WARN",
+                )
+                return
+            self._clear_in_flight_locked(w, tile_id, generation, job_id)
             if tile.state == DELIVERED:
                 return
             if tile.owner == worker_id and tile.generation == generation:
@@ -363,7 +543,8 @@ class Coordinator:
                     f"{w.name} 切割瓦片 {tile_id} 失败（{error}），退回重派",
                     level="WARN",
                 )
-                self._redistribute_pending()
+                if self.job_active:
+                    self._redistribute_pending()
 
     # ------------------------------------------------------------ 掉线/恢复
     def set_offline(self, worker_id: str, cause: str = "手动模拟掉线") -> None:
@@ -380,6 +561,8 @@ class Coordinator:
             # 队列此前已在掉线时清空；这里再兜底一次，防止迟到残留
             w.queue.clear()
             w.in_flight = None
+            w.in_flight_generation = None
+            w.in_flight_job_id = None
             w.wake_event.set()
             self._log(f"{w.name} 恢复在线，可重新领取瓦片")
             self._redistribute_pending()
@@ -424,6 +607,8 @@ class Coordinator:
                     level="WARN",
                 )
         w.in_flight = None
+        w.in_flight_generation = None
+        w.in_flight_job_id = None
 
         self._log(
             f"{w.name} 掉线（{cause}）：共回收 {len(reclaimed)} 张未交付瓦片重派",
@@ -433,6 +618,8 @@ class Coordinator:
 
     def _redistribute_pending(self) -> None:
         """把所有 PENDING 瓦片轮询派给在线且队列最短的执行器。"""
+        if not self.job_active:
+            return
         online = [w for w in self.workers.values() if w.state == ONLINE]
         if not online:
             return
@@ -489,6 +676,7 @@ class Coordinator:
                 tiles_out.append(
                     {
                         "tile_id": tid,
+                        "job_id": t.job_id,
                         "row": t.spec.row,
                         "col": t.spec.col,
                         "width": t.spec.width,
@@ -530,6 +718,7 @@ class Coordinator:
             return {
                 "job": {
                     "job_id": self.job_id,
+                    "token": self.job_token,
                     "active": self.job_active,
                     "source_filename": self.source_filename,
                     "image_width": self.image_width,

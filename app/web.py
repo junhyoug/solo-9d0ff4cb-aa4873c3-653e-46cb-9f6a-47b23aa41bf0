@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import time
 import uuid
 
@@ -18,7 +19,7 @@ from flask import (
 from PIL import Image
 
 from .coordinator import Coordinator, OFFLINE, ONLINE
-from .tiler import TILE_SIZE
+from .tiler import TILE_SIZE, build_grid
 from .worker import SimulatedWorker
 
 ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "tif", "tiff", "bmp", "webp"}
@@ -83,22 +84,33 @@ def create_app(
         job_dir = os.path.join(data_dir, "jobs", job_id)
         os.makedirs(os.path.join(job_dir, "tiles"), exist_ok=True)
         image_path = os.path.join(job_dir, f"source.{ext}")
-        upload.save(image_path)
-
         try:
+            upload.save(image_path)
+            # 先完整解码校验；任何失败都不得影响正在运行的旧任务
             with Image.open(image_path) as im:
                 im.load()
                 width, height = im.size
+            if width <= 0 or height <= 0:
+                raise ValueError("图片尺寸非法")
+            build_grid(width, height)  # 提前验证网格可构建
         except Exception:
+            shutil.rmtree(job_dir, ignore_errors=True)
             abort(400, description="文件无法解析为图片")
 
-        coord.load_job(
-            image_path=image_path,
-            source_filename=upload.filename,
-            job_dir=job_dir,
-            width=width,
-            height=height,
-        )
+        # 校验通过后才切换任务；旧任务未收尾的部分不会阻塞新任务，
+        # 其迟到回报由协调器按任务票据丢弃。
+        try:
+            coord.load_job(
+                image_path=image_path,
+                source_filename=upload.filename,
+                job_dir=job_dir,
+                width=width,
+                height=height,
+                job_id=job_id,
+            )
+        except Exception:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            abort(400, description="新任务装载失败")
         return jsonify(
             {
                 "job_id": job_id,
@@ -146,16 +158,20 @@ def create_app(
     # ---------------------------------------------------------- 下载
     @app.get("/api/tiles/<tile_id>/download")
     def download_tile(tile_id: str):
-        tile = coord.tiles.get(tile_id)
+        tile = coord.get_tile(tile_id)
         if tile is None:
             abort(404, description="未知瓦片")
-        if tile.output_path is None or not os.path.exists(tile.output_path):
+        if tile.output_path is None:
             abort(409, description="瓦片尚未交付")
-        # 路径完全由服务端 tile_id 推导，禁止任何穿越
-        safe_root = os.path.realpath(os.path.join(coord.job_dir, "tiles"))
+        # 路径由该瓦片所属任务目录推导；不同任务即使行列号相同也互不干扰
+        safe_root = os.path.realpath(os.path.join(tile.job_dir, "tiles"))
         real_target = os.path.realpath(tile.output_path)
         if os.path.commonpath([safe_root, real_target]) != safe_root:
             abort(400)
+        if not os.path.isfile(real_target):
+            request_warn = f"瓦片 {tile_id} 已标记交付但文件缺失"
+            coord.log_warning(request_warn)
+            abort(409, description="瓦片产物缺失")
         return send_file(
             real_target,
             mimetype="image/png",

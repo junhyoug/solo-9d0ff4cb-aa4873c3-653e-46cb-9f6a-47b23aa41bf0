@@ -295,6 +295,255 @@ class EndToEndTests(unittest.TestCase):
         )
 
 
+# ------------------------------------------------------------ 换图隔离
+def make_colored_image(path: str, width: int, height: int, color) -> None:
+    Image.new("RGB", (width, height), color).save(path)
+
+
+def load_named_job(coord: Coordinator, tempdir: str, name: str,
+                   width: int, height: int, color) -> str:
+    """在独立子目录中装入任务，模拟“上传新图”。"""
+    base = os.path.join(tempdir, name)
+    os.makedirs(os.path.join(base, "tiles"), exist_ok=True)
+    image_path = os.path.join(base, f"source-{name}.png")
+    make_colored_image(image_path, width, height, color)
+    return coord.load_job(
+        image_path=image_path,
+        source_filename=f"source-{name}.png",
+        job_dir=base,
+        width=width,
+        height=height,
+    )
+
+
+class JobSwitchTests(unittest.TestCase):
+    """换图流程：校验通过立即切任务，旧任务迟到结果不得污染新网格。"""
+
+    def test_valid_new_job_switches_immediately_and_isolates_late_result(self):
+        coord = Coordinator()
+        coord.add_worker("worker-1", "A", 0.1)
+        coord.add_worker("worker-2", "B", 0.1)
+        with tempfile.TemporaryDirectory() as d:
+            old_job = load_named_job(coord, d, "old", 512, 512, (255, 0, 0))
+            # 冻结一张旧任务票据，模拟执行器“正在切”旧图
+            stale_ticket = coord.next_task("worker-1")
+            self.assertIsNotNone(stale_ticket)
+            self.assertEqual(stale_ticket.job_id, old_job)
+            old_path = stale_ticket.output_path
+            make_colored_image(old_path, 256, 256, (255, 0, 0))
+            old_spec = stale_ticket.spec
+
+            # 新图与旧图尺寸相同（行列号完全一致），但内容不同
+            new_job = load_named_job(coord, d, "new", 512, 512, (0, 0, 255))
+            self.assertNotEqual(new_job, old_job)
+            self.assertEqual(coord.job_id, new_job)
+            self.assertTrue(coord.job_active)
+            # 新任务从 0 开始，不继承旧任务任何交付
+            snap = coord.snapshot()
+            self.assertEqual(snap["job"]["job_id"], new_job)
+            self.assertEqual(snap["job"]["counts"][DELIVERED], 0)
+            self.assertEqual(len(snap["tiles"]), 4)
+            self.assertTrue(all(t["job_id"] == new_job for t in snap["tiles"]))
+
+            # 旧任务在切瓦片迟到回交：必须被忽略，不能把新网格同位置标成已交付
+            accepted, _ = coord.deliver(
+                "worker-1", old_spec.tile_id, stale_ticket.generation,
+                old_path, job_id=old_job,
+            )
+            self.assertFalse(accepted)
+            self.assertEqual(coord.tiles[old_spec.tile_id].state, ASSIGNED)
+            self.assertIsNone(coord.tiles[old_spec.tile_id].delivered_by)
+            self.assertEqual(
+                coord.snapshot()["job"]["counts"][DELIVERED], 0,
+                "旧任务迟到结果不得计入新任务进度",
+            )
+
+            # 新任务照常完成，且每张产物内容来自新图
+            for wid in coord.workers:
+                SimulatedWorker(wid, coord).start()
+            coord.start_reaper()
+            try:
+                wait_until(
+                    lambda: all(
+                        t.state == DELIVERED for t in coord.tiles.values()
+                    ),
+                    timeout=15, label="新任务完成",
+                )
+                self.assertEqual(len(coord.tiles), 4)
+                for tile in coord.tiles.values():
+                    self.assertEqual(tile.job_id, new_job)
+                    with Image.open(tile.output_path) as im:
+                        self.assertEqual(im.size,
+                                         (tile.spec.width, tile.spec.height))
+                        px = im.convert("RGB").getpixel((0, 0))
+                        self.assertEqual(px, (0, 0, 255))
+            finally:
+                coord.stop()
+
+    def test_stale_cleanup_never_deletes_new_delivered_tile(self):
+        """旧执行器清理自己的 .part 暂存文件时，新任务成品必须完好。"""
+        coord = Coordinator()
+        coord.add_worker("worker-1", "A", 0.1)
+        coord.add_worker("worker-2", "B", 0.1)
+        with tempfile.TemporaryDirectory() as d:
+            load_named_job(coord, d, "old", 256, 256, (255, 0, 0))
+            stale_ticket = coord.next_task("worker-1")
+            self.assertIsNotNone(stale_ticket)
+            # 旧任务目录里的暂存文件（结构上与新任务完全不同目录）
+            old_tmp = os.path.join(
+                os.path.dirname(stale_ticket.output_path),
+                ".stale.part.png",
+            )
+            make_colored_image(old_tmp, 256, 256, (255, 0, 0))
+
+            new_job = load_named_job(coord, d, "new", 256, 256, (0, 255, 0))
+            # 直接让新任务这张唯一瓦片以新图内容交付
+            ticket = coord.next_task("worker-2")
+            self.assertEqual(ticket.job_id, new_job)
+            make_colored_image(ticket.output_path, 256, 256, (0, 255, 0))
+            accepted, _ = coord.deliver(
+                "worker-2", ticket.tile_id, ticket.generation,
+                ticket.output_path, job_id=ticket.job_id,
+            )
+            self.assertTrue(accepted)
+            final_path = coord.tiles[ticket.tile_id].output_path
+            before = open(final_path, "rb").read()
+
+            # 旧任务迟到交付 + 清理自己的暂存文件
+            coord.deliver(
+                "worker-1", stale_ticket.tile_id, stale_ticket.generation,
+                stale_ticket.output_path, job_id=stale_ticket.job_id,
+            )
+            os.remove(old_tmp)  # 模拟 worker 删自己的 .part
+
+            self.assertTrue(os.path.exists(final_path))
+            self.assertEqual(open(final_path, "rb").read(), before)
+            with Image.open(final_path) as im:
+                self.assertEqual(im.size, (256, 256))
+                self.assertEqual(im.convert("RGB").getpixel((0, 0)),
+                                 (0, 255, 0))
+
+    def test_failed_validation_keeps_current_job(self):
+        """新图校验失败：返回 400，原任务与进度完全不变。"""
+        tempdir = tempfile.mkdtemp(prefix="tile-switch-")
+        app = create_app(
+            data_dir=tempdir, heartbeat_timeout=5.0, worker_delay=0.01
+        )
+        client = app.test_client()
+        coord = app.coord
+        try:
+            buf = io.BytesIO()
+            Image.new("RGB", (542, 296), (10, 200, 90)).save(buf, format="PNG")
+            buf.seek(0)
+            r = client.post(
+                "/api/jobs", data={"image": (buf, "first.png")},
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(r.status_code, 201)
+            job_id = r.get_json()["job_id"]
+            wait_until(
+                lambda: client.get("/api/state").get_json()["job"]["active"]
+                is False,
+                timeout=10, label="首个任务完成",
+            )
+            before = client.get("/api/state").get_json()["job"]
+
+            # 上传坏文件：校验失败，任务不得切换
+            bad = client.post(
+                "/api/jobs",
+                data={"image": (io.BytesIO(b"broken"), "bad.png")},
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(bad.status_code, 400)
+            after = client.get("/api/state").get_json()["job"]
+            self.assertEqual(after["job_id"], job_id)
+            self.assertEqual(after["counts"], before["counts"])
+            self.assertEqual(after["finished_at"], before["finished_at"])
+            # 原有瓦片仍可下载
+            tile = client.get("/api/state").get_json()["tiles"][0]
+            dl = client.get(tile["download"])
+            self.assertEqual(dl.status_code, 200)
+        finally:
+            coord.stop()
+
+    def test_switch_mid_job_and_download_correct_content(self):
+        """新图校验通过立即切换，不等待旧任务收尾；新网格可下载正确内容。"""
+        tempdir = tempfile.mkdtemp(prefix="tile-switch-http-")
+        app = create_app(
+            data_dir=tempdir, heartbeat_timeout=5.0, worker_delay=0.05
+        )
+        client = app.test_client()
+        coord = app.coord
+        try:
+            # 旧任务：大图 + 放慢，保证仍在大规模切割中
+            coord.set_speed("worker-1", 1.5)
+            coord.set_speed("worker-2", 1.5)
+            buf = io.BytesIO()
+            Image.new("RGB", (256 * 4, 256 * 4), (200, 0, 0)).save(
+                buf, format="PNG"
+            )
+            buf.seek(0)
+            r1 = client.post(
+                "/api/jobs", data={"image": (buf, "old.png")},
+                content_type="multipart/form-data",
+            )
+            old_id = r1.get_json()["job_id"]
+            wait_until(
+                lambda: any(
+                    t.state == ASSIGNED for t in coord.tiles.values()
+                ),
+                timeout=5, label="旧任务开始切割",
+            )
+            old_remaining = sum(
+                1 for t in coord.tiles.values() if t.state != DELIVERED
+            )
+            self.assertGreater(old_remaining, 0)
+
+            # 立刻上传新图（同网格尺寸，内容为蓝色）
+            coord.set_speed("worker-1", 0.01)
+            coord.set_speed("worker-2", 0.01)
+            buf = io.BytesIO()
+            Image.new("RGB", (256 * 4, 256 * 4), (0, 0, 200)).save(
+                buf, format="PNG"
+            )
+            buf.seek(0)
+            r2 = client.post(
+                "/api/jobs", data={"image": (buf, "new.png")},
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(r2.status_code, 201)
+            new_id = r2.get_json()["job_id"]
+            self.assertNotEqual(new_id, old_id)
+            self.assertEqual(coord.job_id, new_id)
+
+            # 新任务独立完成，进度只统计本任务
+            wait_until(
+                lambda: client.get("/api/state").get_json()["job"]["active"]
+                is False,
+                timeout=20, label="新任务完成",
+            )
+            state = client.get("/api/state").get_json()
+            self.assertEqual(state["job"]["job_id"], new_id)
+            self.assertEqual(state["job"]["counts"][DELIVERED],
+                             state["job"]["total"])
+            self.assertEqual(state["job"]["progress"], 1.0)
+
+            # 每张新瓦片都能下载到正确尺寸和蓝色内容
+            for tile in state["tiles"]:
+                self.assertEqual(tile["download"],
+                                 f"/api/tiles/{tile['tile_id']}/download")
+                dl = client.get(tile["download"])
+                self.assertEqual(dl.status_code, 200)
+                with Image.open(io.BytesIO(dl.data)) as im:
+                    self.assertEqual(im.format, "PNG")
+                    self.assertEqual(im.size, (tile["width"], tile["height"]))
+                    self.assertEqual(
+                        im.convert("RGB").getpixel((0, 0)), (0, 0, 200)
+                    )
+        finally:
+            coord.stop()
+
+
 # ------------------------------------------------------------ HTTP API
 class ApiTests(unittest.TestCase):
     def setUp(self):
